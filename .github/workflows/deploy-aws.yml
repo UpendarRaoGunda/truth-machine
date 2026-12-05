@@ -1,4 +1,4 @@
-name: Deploy Truth Machine to AWS S3
+name: Deploy Truth Machine to AWS ECS
 on:
   push:
     branches: [main]
@@ -9,6 +9,7 @@ on:
       - "next.config.js"
       - "package.json"
       - "package-lock.json"
+      - "Dockerfile"
       - ".github/workflows/deploy-aws.yml"
   workflow_dispatch:
 permissions:
@@ -20,6 +21,17 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    env:
+      AWS_REGION: ap-southeast-2
+      ECR_REPOSITORY: curiousatoms-truthmachine
+      ECS_CLUSTER: curiousatoms-prod
+      ECS_SERVICE: curiousatoms-truthmachine
+      CONTAINER_NAME: truthmachine
+      CONTAINER_PORT: "3000"
+      CPU: "512"
+      MEMORY: "1024"
+      TARGET_GROUP: arn:aws:elasticloadbalancing:ap-southeast-2:090597375151:targetgroup/ca-truthmachine-tg/82c4f38a23905747
+      LOG_GROUP: /aws/ecs/curiousatoms-prod/truthmachine
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -27,12 +39,25 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
-      - run: npm run build
+      - run: npm run check
       - uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: arn:aws:iam::090597375151:role/CuriousAtomsAppsGitHubDeployRole
-          aws-region: ap-southeast-2
-      - name: Deploy Next.js static export
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push image
         run: |
-          aws s3 sync out/ s3://truthmachine-prod-090597375151-ap-southeast-2/ --delete
-          aws s3 cp out/ s3://truthmachine-prod-090597375151-ap-southeast-2/ --recursive --exclude "*" --include "index.html" --cache-control "no-cache, no-store, must-revalidate"
+          IMAGE="090597375151.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${GITHUB_SHA}"
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+      - name: Register task definition and deploy service
+        run: |
+          TASK_DEF=$(aws ecs register-task-definition --family curiousatoms-truthmachine --network-mode awsvpc --requires-compatibilities FARGATE --cpu "$CPU" --memory "$MEMORY" --execution-role-arn arn:aws:iam::090597375151:role/curiousatoms-prod-execution --container-definitions "[{\"name\":\"$CONTAINER_NAME\",\"image\":\"$IMAGE\",\"essential\":true,\"portMappings\":[{\"containerPort\":$CONTAINER_PORT,\"protocol\":\"tcp\"}],\"logConfiguration\":{\"logDriver\":\"awslogs\",\"options\":{\"awslogs-group\":\"$LOG_GROUP\",\"awslogs-region\":\"$AWS_REGION\",\"awslogs-stream-prefix\":\"app\"}}}]" --query taskDefinition.taskDefinitionArn --output text)
+          STATUS=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --query 'services[0].status' --output text 2>/dev/null || true)
+          if [ "$STATUS" = "ACTIVE" ]; then
+            aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "$TASK_DEF" --force-new-deployment >/dev/null
+          else
+            aws ecs create-service --cluster "$ECS_CLUSTER" --service-name "$ECS_SERVICE" --task-definition "$TASK_DEF" --desired-count 1 --launch-type FARGATE --network-configuration "awsvpcConfiguration={subnets=[subnet-04c9670d5f82a84a3,subnet-00960e34b3ef21e60,subnet-0b5f6c73ec54bbf0d],securityGroups=[sg-074ac18734b7b9549],assignPublicIp=ENABLED}" --load-balancers "targetGroupArn=$TARGET_GROUP,containerName=$CONTAINER_NAME,containerPort=$CONTAINER_PORT" --health-check-grace-period-seconds 120 >/dev/null
+          fi
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
