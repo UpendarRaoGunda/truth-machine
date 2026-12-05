@@ -1,0 +1,38 @@
+name: Deploy Truth Machine to AWS S3
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "lib/**"
+      - "public/**"
+      - "next.config.js"
+      - "package.json"
+      - "package-lock.json"
+      - ".github/workflows/deploy-aws.yml"
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+concurrency:
+  group: truthmachine-aws-production
+  cancel-in-progress: true
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::090597375151:role/CuriousAtomsAppsGitHubDeployRole
+          aws-region: ap-southeast-2
+      - name: Deploy Next.js static export
+        run: |
+          aws s3 sync out/ s3://truthmachine-prod-090597375151-ap-southeast-2/ --delete
+          aws s3 cp out/ s3://truthmachine-prod-090597375151-ap-southeast-2/ --recursive --exclude "*" --include "index.html" --cache-control "no-cache, no-store, must-revalidate"
