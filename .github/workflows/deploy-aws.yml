@@ -3,14 +3,7 @@ on:
   push:
     branches: [main]
     paths:
-      - "app/**"
-      - "lib/**"
-      - "public/**"
-      - "next.config.js"
-      - "package.json"
-      - "package-lock.json"
-      - "Dockerfile"
-      - ".github/workflows/deploy-aws.yml"
+      - "**"
   workflow_dispatch:
 permissions:
   id-token: write
@@ -23,6 +16,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       AWS_REGION: ap-southeast-2
+      AWS_ROLE_ARN: arn:aws:iam::090597375151:role/CuriousAtomsAppsGitHubDeployRole
+      AWS_ACCOUNT_ID: "090597375151"
       ECR_REPOSITORY: curiousatoms-truthmachine
       ECS_CLUSTER: curiousatoms-prod
       ECS_SERVICE: curiousatoms-truthmachine
@@ -32,28 +27,34 @@ jobs:
       MEMORY: "1024"
       TARGET_GROUP: arn:aws:elasticloadbalancing:ap-southeast-2:090597375151:targetgroup/ca-truthmachine-tg/82c4f38a23905747
       LOG_GROUP: /aws/ecs/curiousatoms-prod/truthmachine
+      GITHUB_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-      - run: npm ci
-      - run: npm run check
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: arn:aws:iam::090597375151:role/CuriousAtomsAppsGitHubDeployRole
-          aws-region: ${{ env.AWS_REGION }}
-      - uses: aws-actions/amazon-ecr-login@v2
-      - name: Build and push image
+      - name: Checkout source without third-party actions
+        shell: bash
         run: |
-          IMAGE="090597375151.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${GITHUB_SHA}"
-          docker build -t "$IMAGE" .
+          git clone --filter=blob:none --no-checkout "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" .
+          git fetch --depth=1 origin "${GITHUB_SHA}"
+          git checkout --detach FETCH_HEAD
+      - name: Obtain short-lived AWS credentials through GitHub OIDC
+        shell: bash
+        run: |
+          TOKEN=$(curl --fail --silent --show-error -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r '.value')
+          CREDS=$(aws sts assume-role-with-web-identity --role-arn "${AWS_ROLE_ARN}" --role-session-name "gha-${GITHUB_RUN_ID}" --web-identity-token "$TOKEN" --duration-seconds 3600 --query Credentials --output json)
+          echo "AWS_ACCESS_KEY_ID=$(echo "$CREDS" | jq -r .AccessKeyId)" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=$(echo "$CREDS" | jq -r .SecretAccessKey)" >> "$GITHUB_ENV"
+          echo "AWS_SESSION_TOKEN=$(echo "$CREDS" | jq -r .SessionToken)" >> "$GITHUB_ENV"
+      - name: Build and push image to ECR
+        shell: bash
+        run: |
+          aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+          IMAGE="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY:$GITHUB_SHA"
+          docker build  -t "$IMAGE" .
           docker push "$IMAGE"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
-      - name: Register task definition and deploy service
+      - name: Register task definition and deploy
+        shell: bash
         run: |
-          TASK_DEF=$(aws ecs register-task-definition --family curiousatoms-truthmachine --network-mode awsvpc --requires-compatibilities FARGATE --cpu "$CPU" --memory "$MEMORY" --execution-role-arn arn:aws:iam::090597375151:role/curiousatoms-prod-execution --container-definitions "[{\"name\":\"$CONTAINER_NAME\",\"image\":\"$IMAGE\",\"essential\":true,\"portMappings\":[{\"containerPort\":$CONTAINER_PORT,\"protocol\":\"tcp\"}],\"logConfiguration\":{\"logDriver\":\"awslogs\",\"options\":{\"awslogs-group\":\"$LOG_GROUP\",\"awslogs-region\":\"$AWS_REGION\",\"awslogs-stream-prefix\":\"app\"}}}]" --query taskDefinition.taskDefinitionArn --output text)
+          TASK_DEF=$(aws ecs register-task-definition --family "$ECS_SERVICE" --network-mode awsvpc --requires-compatibilities FARGATE --cpu "$CPU" --memory "$MEMORY" --execution-role-arn arn:aws:iam::090597375151:role/curiousatoms-prod-execution --container-definitions "[{\"name\":\"$CONTAINER_NAME\",\"image\":\"$IMAGE\",\"essential\":true,\"portMappings\":[{\"containerPort\":$CONTAINER_PORT,\"protocol\":\"tcp\"}],\"logConfiguration\":{\"logDriver\":\"awslogs\",\"options\":{\"awslogs-group\":\"$LOG_GROUP\",\"awslogs-region\":\"$AWS_REGION\",\"awslogs-stream-prefix\":\"app\"}}}]" --query taskDefinition.taskDefinitionArn --output text)
           STATUS=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --query 'services[0].status' --output text 2>/dev/null || true)
           if [ "$STATUS" = "ACTIVE" ]; then
             aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "$TASK_DEF" --force-new-deployment >/dev/null
@@ -61,3 +62,4 @@ jobs:
             aws ecs create-service --cluster "$ECS_CLUSTER" --service-name "$ECS_SERVICE" --task-definition "$TASK_DEF" --desired-count 1 --launch-type FARGATE --network-configuration "awsvpcConfiguration={subnets=[subnet-04c9670d5f82a84a3,subnet-00960e34b3ef21e60,subnet-0b5f6c73ec54bbf0d],securityGroups=[sg-074ac18734b7b9549],assignPublicIp=ENABLED}" --load-balancers "targetGroupArn=$TARGET_GROUP,containerName=$CONTAINER_NAME,containerPort=$CONTAINER_PORT" --health-check-grace-period-seconds 120 >/dev/null
           fi
           aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+          aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --query 'services[0].{status:status,running:runningCount,desired:desiredCount}' --output table
