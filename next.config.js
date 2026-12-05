@@ -6,6 +6,7 @@ try { ancestryOrigin = ancestryApi ? new URL(ancestryApi).origin : ""; } catch {
 const nextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
+  output: "standalone",
   images: { remotePatterns: [{ protocol: "https", hostname: "upload.wikimedia.org" }] },
   async headers() {
     const connectSources = ["'self'", ancestryOrigin].filter(Boolean).join(" ");
